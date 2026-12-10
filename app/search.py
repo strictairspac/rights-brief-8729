@@ -1,10 +1,16 @@
+from app.domain.clauses import compact
 from app.domain.contracts import DEMOS
-from app.domain.engine import evaluate
+from app.domain.engine import evaluate, work_documents
 from app.errors import BusinessError, Missing
 from app.jsoncodec import dump, object_value
 from app.policies import get
 from app.postings import lookup
 from app.releases import active, checked_snapshot
+
+
+# 发行样单核的是发行岗能看到的首条引用：无论由哪个岗位复签，
+# 都按发行岗（viewer）的可见性评估，复签命中数才与发行实查相符。
+SAMPLE_ROLE = "viewer"
 
 
 def context_for(actor, current, query):
@@ -47,12 +53,25 @@ def live_search(db, query, actor):
             "snapshot": current["checksum"]}
 
 
+def example_book(rows, query):
+    """Attribute a sheet case to the single contract its work title resolves to."""
+    title = query.get("text")
+    if not isinstance(title, str):
+        return None
+    try:
+        key = compact(title)
+    except (ValueError, TypeError):
+        return None
+    documents = work_documents(rows, key)
+    return documents[0]["id"] if len(documents) == 1 else None
+
+
 def validate_examples(rows, policy, actor, examples=None, current=None):
     current = current or {"revision": 0, "generation": 0}
     cases = examples if examples is not None else DEMOS
     if not isinstance(cases, (list, tuple)) or not 1 <= len(cases) <= 100:
         raise BusinessError("Supply 1–100 query examples")
-    output = []
+    output, books = [], {}
     for case in cases:
         if not isinstance(case, (list, tuple)) or len(case) != 2:
             raise BusinessError("Each example is [query, expected_top_id]")
@@ -60,7 +79,14 @@ def validate_examples(rows, policy, actor, examples=None, current=None):
         query = object_value(query, "example query")
         if expected is not None and not isinstance(expected, str):
             raise BusinessError("Expected item ID must be a string or null")
-        result = execute(query, rows, policy, context_for(actor, current, query))
+        context = {**context_for(actor, current, query), "role": SAMPLE_ROLE}
+        result = execute(query, rows, policy, context)
         actual = result["items"][0]["id"] if result["items"] else None
-        output.append({"expected": expected, "actual": actual, "pass": actual == expected})
-    return {"matched": sum(row["pass"] for row in output), "total": len(output), "cases": output}
+        book = example_book(rows, query)
+        output.append({"expected": expected, "actual": actual, "pass": actual == expected, "book": book})
+        if book is not None:
+            tally = books.setdefault(book, {"matched": 0, "total": 0})
+            tally["total"] += 1
+            tally["matched"] += int(actual == expected)
+    return {"matched": sum(row["pass"] for row in output), "total": len(output),
+            "cases": output, "books": books}

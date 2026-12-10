@@ -38,7 +38,11 @@ class CatalogService:
     def info(self, actor):
         actor.require("preview")
         with self.store.transaction() as db:
-            return {"current": releases.active(db), "policies": policies.inventory(db),
+            current = releases.active(db)
+            if current is not None:
+                # 各书实际在用的版次随当前发布一起可查。
+                current = {**current, "works": releases.live_works(db, current["generation"])}
+            return {"current": current, "policies": policies.inventory(db),
                     "releases": releases.all_releases(db), "input_high_water": inventory.change_number(db)}
 
     def search(self, actor, query, observe=False):

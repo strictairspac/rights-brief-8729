@@ -1,6 +1,7 @@
 import re
 
 from app import inventory, policies, releases
+from app.domain.clauses import ID as CONTRACT_ID
 from app.domain.contracts import DEMOS
 from app.errors import BusinessError, Conflict
 from app.jsoncodec import digest, integer, object_value
@@ -46,12 +47,27 @@ def _expect(body, field, actual):
         raise Conflict("Draft changed after preview", details={field.removeprefix("expected_"): actual})
 
 
+def _contracts(body):
+    """分书上线：签单上本次签发（上线）的书目，按合同号选择。"""
+    selection = body.get("contracts")
+    if selection is None:
+        return None
+    if not isinstance(selection, list) or not 1 <= len(selection) <= 50:
+        raise BusinessError("contracts must list 1–50 contract IDs")
+    if any(not isinstance(item, str) or not CONTRACT_ID.fullmatch(item) for item in selection):
+        raise BusinessError("contracts must list contract IDs like DOC-MAP")
+    if len(set(selection)) != len(selection):
+        raise BusinessError("contracts must not repeat a contract")
+    return sorted(set(selection))
+
+
 def publish(db, actor, body):
     current = releases.require_generation(db, body.get("expected_generation")) or {"generation": 0}
     revision = integer(body.get("revision"), "revision", 1)
     require_match = body.get("require_match", False)
     if type(require_match) is not bool:
         raise BusinessError("require_match must be boolean")
+    contracts = _contracts(body)
     snapshot = _snapshot(db)
     _, high_water, checksum = snapshot
     _expect(body, "expected_high_water", high_water)
@@ -63,9 +79,26 @@ def publish(db, actor, body):
     examples = body.get("examples")
     report = default if examples is None else _draft(actor, current["generation"], revision, policy, snapshot, examples)
     _expect(body, "expected_preview_checksum", report["preview_checksum"])
-    if require_match and report["matched"] != report["total"]:
-        failures = [case for case in report["cases"] if not case["pass"]]
-        raise Conflict("Draft failed requested release checks", details={
-            "matched": report["matched"], "total": report["total"], "failures": failures,
-        })
-    return releases.publish(db, revision, body["expected_generation"], actor.name)
+    if contracts is None:
+        if require_match and report["matched"] != report["total"]:
+            failures = [case for case in report["cases"] if not case["pass"]]
+            raise Conflict("Draft failed requested release checks", details={
+                "matched": report["matched"], "total": report["total"], "failures": failures,
+            })
+    else:
+        # 错引未改的书留在旧版：所选书目（及不属任何书的样张）必须全部命中，
+        # 未选书目的错引只报告、不拦截本次分签。
+        selected = set(contracts)
+        failures = [case for case in report["cases"]
+                    if not case["pass"] and (case["book"] is None or case["book"] in selected)]
+        if failures:
+            raise Conflict("Selected books have unmatched sheet citations", details={
+                "matched": report["matched"], "total": report["total"],
+                "books": report["books"], "failures": failures,
+            })
+    release = releases.publish(db, revision, body["expected_generation"], actor.name, contracts=contracts)
+    output = {**release, "sheet": {"matched": report["matched"], "total": report["total"],
+                                   "books": report["books"]}}
+    if contracts is not None:
+        output["signed"] = contracts
+    return output
